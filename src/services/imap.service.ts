@@ -1773,4 +1773,89 @@ export default class ImapService {
 
     return parts;
   }
+
+  // -------------------------------------------------------------------------
+  // ESEARCH: efficient count and paged search (RFC 4731 + RFC 9394)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Count messages matching criteria — instant COUNT via ESEARCH.
+   * No UID list is materialised. Ideal for large mailboxes.
+   */
+  async countMessages(
+    account: string,
+    folder: string,
+    query: Record<string, unknown>,
+  ): Promise<number> {
+    const client = await this.connections.getImapClient(account);
+    const lock = await client.getMailboxLock(sanitizeMailboxName(folder));
+    try {
+      const result = await (
+        client as unknown as {
+          search: (q: unknown, opts: unknown) => Promise<unknown>;
+        }
+      ).search(query, { uid: true, returnOptions: ['COUNT'] });
+      if (!result || typeof result !== 'object' || Array.isArray(result)) return 0;
+      return (result as { count?: number }).count ?? 0;
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Paged search — one page of UIDs as a compact sequence-set string.
+   *
+   * Page 1 fetches COUNT + first page in a single IMAP round-trip.
+   * Subsequent pages fetch only their PARTIAL range.
+   *
+   * The returned `uids` string can be passed directly to bulk IMAP operations
+   * (move, delete, flag) without expansion.
+   */
+  async searchPaged(
+    account: string,
+    folder: string,
+    query: Record<string, unknown>,
+    page: number,
+    pageSize: number,
+  ): Promise<{
+    total?: number;
+    page: number;
+    pageSize: number;
+    uids: string;
+    hasMore: boolean;
+  }> {
+    const start = (page - 1) * pageSize + 1;
+    const end = page * pageSize;
+    const partialRange = `${start}:${end}`;
+
+    const returnOptions: ('COUNT' | { partial: string })[] =
+      page === 1 ? ['COUNT', { partial: partialRange }] : [{ partial: partialRange }];
+
+    const client = await this.connections.getImapClient(account);
+    const lock = await client.getMailboxLock(sanitizeMailboxName(folder));
+    try {
+      const result = await (
+        client as unknown as {
+          search: (q: unknown, opts: unknown) => Promise<unknown>;
+        }
+      ).search(query, { uid: true, returnOptions });
+
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        return { page, pageSize, uids: '', hasMore: false };
+      }
+
+      const esearch = result as {
+        count?: number;
+        partial?: { range: string; messages: string };
+      };
+
+      const uids = esearch.partial?.messages ?? '';
+      const total = esearch.count;
+      const hasMore = total !== undefined ? end < total : false;
+
+      return { total, page, pageSize, uids, hasMore };
+    } finally {
+      lock.release();
+    }
+  }
 }

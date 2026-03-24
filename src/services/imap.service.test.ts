@@ -166,3 +166,116 @@ describe('ImapService', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// countMessages
+// ---------------------------------------------------------------------------
+
+describe('ImapService.countMessages', () => {
+  let client: ReturnType<typeof createMockImapClient>;
+  let service: ImapService;
+
+  beforeEach(() => {
+    client = createMockImapClient();
+    const connections = createMockConnectionManager(client);
+    service = new ImapService(connections);
+  });
+
+  it('returns count from ESEARCH result', async () => {
+    client.search.mockResolvedValue({ count: 42 });
+    const result = await service.countMessages('test', 'INBOX', { seen: false });
+    expect(result).toBe(42);
+  });
+
+  it('passes returnOptions: ["COUNT"] to client.search', async () => {
+    client.search.mockResolvedValue({ count: 7 });
+    await service.countMessages('test', 'INBOX', { seen: true });
+    expect(client.search).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ returnOptions: ['COUNT'] }),
+    );
+  });
+
+  it('returns 0 when search returns falsy', async () => {
+    client.search.mockResolvedValue(false);
+    const result = await service.countMessages('test', 'INBOX', {});
+    expect(result).toBe(0);
+  });
+
+  it('releases the mailbox lock', async () => {
+    client.search.mockResolvedValue({ count: 1 });
+    await service.countMessages('test', 'INBOX', {});
+    expect(client._releaseFn).toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// searchPaged
+// ---------------------------------------------------------------------------
+
+describe('ImapService.searchPaged', () => {
+  let client: ReturnType<typeof createMockImapClient>;
+  let service: ImapService;
+
+  beforeEach(() => {
+    client = createMockImapClient();
+    const connections = createMockConnectionManager(client);
+    service = new ImapService(connections);
+  });
+
+  it('page 1: requests COUNT + PARTIAL in one call', async () => {
+    client.search.mockResolvedValue({
+      count: 200,
+      partial: { range: '1:100', messages: '1001,1003:1010' },
+    });
+    const result = await service.searchPaged('test', 'INBOX', {}, 1, 100);
+    expect(client.search).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        returnOptions: ['COUNT', { partial: '1:100' }],
+      }),
+    );
+    expect(result).toEqual({
+      total: 200,
+      page: 1,
+      pageSize: 100,
+      uids: '1001,1003:1010',
+      hasMore: true,
+    });
+  });
+
+  it('page 2: requests PARTIAL only, omits total', async () => {
+    client.search.mockResolvedValue({
+      partial: { range: '101:200', messages: '2001,2002' },
+    });
+    const result = await service.searchPaged('test', 'INBOX', {}, 2, 100);
+    expect(client.search).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        returnOptions: [{ partial: '101:200' }],
+      }),
+    );
+    expect(result).toEqual({
+      total: undefined,
+      page: 2,
+      pageSize: 100,
+      uids: '2001,2002',
+      hasMore: false,
+    });
+  });
+
+  it('hasMore is false when end >= total', async () => {
+    client.search.mockResolvedValue({
+      count: 50,
+      partial: { range: '1:100', messages: '1001:1050' },
+    });
+    const result = await service.searchPaged('test', 'INBOX', {}, 1, 100);
+    expect(result.hasMore).toBe(false); // 100 >= 50
+  });
+
+  it('releases the mailbox lock', async () => {
+    client.search.mockResolvedValue({ count: 0, partial: { range: '1:100', messages: '' } });
+    await service.searchPaged('test', 'INBOX', {}, 1, 100);
+    expect(client._releaseFn).toHaveBeenCalled();
+  });
+});
