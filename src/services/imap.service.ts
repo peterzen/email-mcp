@@ -4,7 +4,7 @@
  * No MCP dependency — fully unit-testable.
  */
 
-import type { ImapFlow } from 'imapflow';
+import type { ImapFlow, SearchObject } from 'imapflow';
 import type { IConnectionManager } from '../connections/types.js';
 import { sanitizeMailboxName, sanitizeSearchQuery } from '../safety/validation.js';
 import type {
@@ -1782,11 +1782,7 @@ export default class ImapService {
    * Count messages matching criteria — instant COUNT via ESEARCH.
    * No UID list is materialised. Ideal for large mailboxes.
    */
-  async countMessages(
-    account: string,
-    folder: string,
-    query: Record<string, unknown>,
-  ): Promise<number> {
+  async countMessages(account: string, folder: string, query: SearchObject): Promise<number> {
     const client = await this.connections.getImapClient(account);
     const lock = await client.getMailboxLock(sanitizeMailboxName(folder));
     try {
@@ -1814,7 +1810,7 @@ export default class ImapService {
   async searchPaged(
     account: string,
     folder: string,
-    query: Record<string, unknown>,
+    query: SearchObject,
     page: number,
     pageSize: number,
   ): Promise<{
@@ -1851,7 +1847,7 @@ export default class ImapService {
 
       const uids = esearch.partial?.messages ?? '';
       const total = esearch.count;
-      const hasMore = total !== undefined ? end < total : false;
+      const hasMore = total !== undefined ? end < total : uids !== '';
 
       return { total, page, pageSize, uids, hasMore };
     } finally {

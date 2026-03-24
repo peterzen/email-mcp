@@ -244,9 +244,9 @@ describe('ImapService.searchPaged', () => {
     });
   });
 
-  it('page 2: requests PARTIAL only, omits total', async () => {
+  it('page 2: requests PARTIAL only, hasMore false when no uids returned', async () => {
     client.search.mockResolvedValue({
-      partial: { range: '101:200', messages: '2001,2002' },
+      partial: { range: '101:200', messages: '' }, // empty = no more results
     });
     const result = await service.searchPaged('test', 'INBOX', {}, 2, 100);
     expect(client.search).toHaveBeenCalledWith(
@@ -259,9 +259,18 @@ describe('ImapService.searchPaged', () => {
       total: undefined,
       page: 2,
       pageSize: 100,
-      uids: '2001,2002',
+      uids: '',
       hasMore: false,
     });
+  });
+
+  it('page 2: hasMore true when uids returned and total unknown', async () => {
+    client.search.mockResolvedValue({
+      partial: { range: '101:200', messages: '2001,2002' },
+    });
+    const result = await service.searchPaged('test', 'INBOX', {}, 2, 100);
+    expect(result.hasMore).toBe(true);
+    expect(result.uids).toBe('2001,2002');
   });
 
   it('hasMore is false when end >= total', async () => {
