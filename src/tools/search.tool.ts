@@ -52,12 +52,24 @@ export default function registerSearchTools(server: McpServer, imapService: Imap
     queryParams,
     { readOnlyHint: true, destructiveHint: false },
     async (params) => {
-      const count = await imapService.countMessages(
-        params.account,
-        params.folder,
-        buildQuery(params),
-      );
-      return { content: [{ type: 'text' as const, text: JSON.stringify({ count }) }] };
+      try {
+        const count = await imapService.countMessages(
+          params.account,
+          params.folder,
+          buildQuery(params),
+        );
+        return { content: [{ type: 'text' as const, text: JSON.stringify({ count }) }] };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: `Failed to count messages: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
     },
   );
 
@@ -73,27 +85,39 @@ export default function registerSearchTools(server: McpServer, imapService: Imap
     },
     { readOnlyHint: true, destructiveHint: false },
     async (params) => {
-      const result = await imapService.searchPaged(
-        params.account,
-        params.folder,
-        buildQuery(params),
-        params.page,
-        params.page_size,
-      );
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify({
-              total: result.total,
-              page: result.page,
-              page_size: result.pageSize,
-              uids: result.uids,
-              has_more: result.hasMore,
-            }),
-          },
-        ],
-      };
+      try {
+        const result = await imapService.searchPaged(
+          params.account,
+          params.folder,
+          buildQuery(params),
+          params.page,
+          params.page_size,
+        );
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({
+                total: result.total,
+                page: result.page,
+                page_size: result.pageSize,
+                uids: result.uids,
+                has_more: result.hasMore,
+              }),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: `Failed to search emails: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
     },
   );
 }
