@@ -22,6 +22,7 @@ vi.mock('./templates.tool.js', () => ({
   registerTemplateReadTools: vi.fn(),
   registerTemplateWriteTools: vi.fn(),
 }));
+vi.mock('./search.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./thread.tool.js', () => ({ default: vi.fn() }));
 vi.mock('./watcher.tool.js', () => ({ default: vi.fn() }));
 
