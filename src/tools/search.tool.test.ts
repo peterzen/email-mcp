@@ -13,7 +13,7 @@ describe('registerSearchTools', () => {
   beforeEach(() => {
     registeredTools = {};
     mockServer = {
-      tool: vi.fn((name: string, _desc: unknown, _schema: unknown, handler: unknown) => {
+      tool: vi.fn((name: string, _desc: unknown, _schema: unknown, _annotations: unknown, handler: unknown) => {
         registeredTools[name] = handler;
       }),
     } as unknown as McpServer;

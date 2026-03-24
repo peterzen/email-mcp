@@ -31,8 +31,16 @@ function buildQuery(params: {
   const q: SearchObject = {};
   if (params.from) q.from = params.from;
   if (params.subject) q.subject = params.subject;
-  if (params.since) q.since = new Date(params.since);
-  if (params.before) q.before = new Date(params.before);
+  if (params.since) {
+    const d = new Date(params.since);
+    if (isNaN(d.getTime())) throw new Error(`Invalid 'since' date: ${params.since}`);
+    q.since = d;
+  }
+  if (params.before) {
+    const d = new Date(params.before);
+    if (isNaN(d.getTime())) throw new Error(`Invalid 'before' date: ${params.before}`);
+    q.before = d;
+  }
   if (params.seen !== undefined) q.seen = params.seen;
   return q;
 }
@@ -42,6 +50,7 @@ export default function registerSearchTools(server: McpServer, imapService: Imap
     'email_count',
     'Count emails matching criteria without fetching them. Efficient for large mailboxes.',
     queryParams,
+    { readOnlyHint: true, destructiveHint: false },
     async (params) => {
       const count = await imapService.countMessages(
         params.account,
@@ -62,6 +71,7 @@ export default function registerSearchTools(server: McpServer, imapService: Imap
       page: z.number().int().min(1).default(1).describe('Page number, 1-based'),
       page_size: z.number().int().min(1).max(500).default(100).describe('Results per page'),
     },
+    { readOnlyHint: true, destructiveHint: false },
     async (params) => {
       const result = await imapService.searchPaged(
         params.account,
