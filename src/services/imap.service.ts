@@ -211,6 +211,37 @@ async function messageToEmail(
 }
 
 // ---------------------------------------------------------------------------
+// Sequence-set utilities
+// ---------------------------------------------------------------------------
+
+/**
+ * Count the number of individual messages described by a compact IMAP
+ * sequence-set string (e.g. "1,5:8,20" → 6).
+ * Used to detect the last page of a PARTIAL search when the total is unknown.
+ */
+function countSequenceSet(seqSet: string): number {
+  if (!seqSet) return 0;
+  let count = 0;
+  for (const part of seqSet.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const rangeParts = trimmed.split(':');
+    if (rangeParts.length === 2) {
+      const lo = Number(rangeParts[0]);
+      const hi = Number(rangeParts[1]);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
+        count += hi - lo + 1;
+      } else {
+        count += 1; // malformed range, count as 1
+      }
+    } else {
+      count += 1; // single UID
+    }
+  }
+  return count;
+}
+
+// ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
 
@@ -1791,7 +1822,9 @@ export default class ImapService {
           search: (q: unknown, opts: unknown) => Promise<unknown>;
         }
       ).search(query, { uid: true, returnOptions: ['COUNT'] });
-      if (!result || typeof result !== 'object' || Array.isArray(result)) return 0;
+      if (!result) return 0;
+      if (Array.isArray(result)) return (result as number[]).length;
+      if (typeof result !== 'object') return 0;
       return (result as { count?: number }).count ?? 0;
     } finally {
       lock.release();
@@ -1836,7 +1869,21 @@ export default class ImapService {
         }
       ).search(query, { uid: true, returnOptions });
 
-      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      if (!result) {
+        return { page, pageSize, uids: '', hasMore: false };
+      }
+
+      if (Array.isArray(result)) {
+        // Compatibility fallback: ESEARCH not available, imapflow returned full UID array
+        const uidArray = result as number[];
+        const total = uidArray.length;
+        const pageSlice = uidArray.slice(start - 1, end);
+        const uids = pageSlice.join(',');
+        const hasMore = end < total;
+        return { total, page, pageSize, uids, hasMore };
+      }
+
+      if (typeof result !== 'object') {
         return { page, pageSize, uids: '', hasMore: false };
       }
 
@@ -1847,7 +1894,7 @@ export default class ImapService {
 
       const uids = esearch.partial?.messages ?? '';
       const total = esearch.count;
-      const hasMore = total !== undefined ? end < total : uids !== '';
+      const hasMore = total !== undefined ? end < total : countSequenceSet(uids) === pageSize;
 
       return { total, page, pageSize, uids, hasMore };
     } finally {

@@ -264,13 +264,25 @@ describe('ImapService.searchPaged', () => {
     });
   });
 
-  it('page 2: hasMore true when uids returned and total unknown', async () => {
+  it('page 2: hasMore false when server returns fewer messages than pageSize (total unknown)', async () => {
+    // Only 2 messages returned for a pageSize-100 request → this is the last page
     client.search.mockResolvedValue({
       partial: { range: '101:200', messages: '2001,2002' },
     });
     const result = await service.searchPaged('test', 'INBOX', {}, 2, 100);
-    expect(result.hasMore).toBe(true);
+    expect(result.hasMore).toBe(false);
     expect(result.uids).toBe('2001,2002');
+  });
+
+  it('page 2: hasMore true when server returns exactly pageSize messages (total unknown)', async () => {
+    // Exactly 100 messages returned → assume there may be more
+    const uids = Array.from({ length: 100 }, (_, i) => 2001 + i).join(',');
+    client.search.mockResolvedValue({
+      partial: { range: '101:200', messages: uids },
+    });
+    const result = await service.searchPaged('test', 'INBOX', {}, 2, 100);
+    expect(result.hasMore).toBe(true);
+    expect(result.uids).toBe(uids);
   });
 
   it('hasMore is false when end >= total', async () => {
