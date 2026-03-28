@@ -4,7 +4,7 @@
  * No MCP dependency — fully unit-testable.
  */
 
-import type { ImapFlow } from 'imapflow';
+import type { ImapFlow, SearchObject } from 'imapflow';
 import type { IConnectionManager } from '../connections/types.js';
 import { sanitizeMailboxName, sanitizeSearchQuery } from '../safety/validation.js';
 import type {
@@ -208,6 +208,84 @@ async function messageToEmail(
     attachments: extractAttachments(msg.bodyStructure),
     headers,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Sequence-set utilities
+// ---------------------------------------------------------------------------
+
+/**
+ * Count the number of individual messages described by a compact IMAP
+ * sequence-set string (e.g. "1,5:8,20" → 6).
+ * Used to detect the last page of a PARTIAL search when the total is unknown.
+ */
+function countSequenceSet(seqSet: string): number {
+  if (!seqSet) return 0;
+  return seqSet
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .reduce((count, part) => {
+      const [loStr, hiStr] = part.split(':');
+      if (hiStr === undefined) return count + 1;
+      const lo = Number(loStr);
+      const hi = Number(hiStr);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) return count + (hi - lo + 1);
+      return count + 1; // malformed range, count as 1
+    }, 0);
+}
+
+/**
+ * Expand a compact sequence-set string into an array of individual UIDs.
+ * E.g. "1,5:8,20" → [1, 5, 6, 7, 8, 20]
+ */
+function expandSequenceSet(seqSet: string): number[] {
+  if (!seqSet) return [];
+  return seqSet
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .flatMap((part) => {
+      const [loStr, hiStr] = part.split(':');
+      if (hiStr === undefined) {
+        const n = Number(loStr);
+        return Number.isFinite(n) ? [n] : [];
+      }
+      const lo = Number(loStr);
+      const hi = Number(hiStr);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [];
+      return Array.from({ length: hi - lo + 1 }, (_, idx) => lo + idx);
+    });
+}
+
+/**
+ * Compact an array of UIDs into sequence-set notation.
+ * E.g. [1, 5, 6, 7, 8, 20] → "1,5:8,20"
+ */
+function compactSequenceSet(uids: number[]): string {
+  if (uids.length === 0) return '';
+  return uids
+    .reduce<[number, number][]>((ranges, uid) => {
+      const last = ranges[ranges.length - 1];
+      if (last && uid === last[1] + 1) {
+        last[1] = uid;
+      } else {
+        ranges.push([uid, uid]);
+      }
+      return ranges;
+    }, [])
+    .map(([lo, hi]) => (lo === hi ? `${lo}` : `${lo}:${hi}`))
+    .join(',');
+}
+
+/**
+ * Extract a positional slice from a compact sequence-set string.
+ * Expands ranges, slices by position [startIdx, endIdx), then re-compacts.
+ * Used when server has ESEARCH but not PARTIAL — we get ALL UIDs as a
+ * compact string and page client-side.
+ */
+function sliceSequenceSet(seqSet: string, startIdx: number, endIdx: number): string {
+  return compactSequenceSet(expandSequenceSet(seqSet).slice(startIdx, endIdx));
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,5 +1850,121 @@ export default class ImapService {
     }
 
     return parts;
+  }
+
+  // -------------------------------------------------------------------------
+  // ESEARCH: efficient count and paged search (RFC 4731 + RFC 9394)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Count messages matching criteria — instant COUNT via ESEARCH.
+   * No UID list is materialised. Ideal for large mailboxes.
+   */
+  async countMessages(account: string, folder: string, query: SearchObject): Promise<number> {
+    const client = await this.connections.getImapClient(account);
+    const lock = await client.getMailboxLock(sanitizeMailboxName(folder));
+    try {
+      const result = await (
+        client as unknown as {
+          search: (q: unknown, opts: unknown) => Promise<unknown>;
+        }
+      ).search(query, { uid: true, returnOptions: ['COUNT'] });
+      if (!result) return 0;
+      if (Array.isArray(result)) return (result as number[]).length;
+      if (typeof result !== 'object') return 0;
+      return (result as { count?: number }).count ?? 0;
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Paged search — one page of UIDs as a compact sequence-set string.
+   *
+   * Page 1 fetches COUNT + first page in a single IMAP round-trip.
+   * Subsequent pages fetch only their PARTIAL range.
+   *
+   * The returned `uids` string can be passed directly to bulk IMAP operations
+   * (move, delete, flag) without expansion.
+   */
+  async searchPaged(
+    account: string,
+    folder: string,
+    query: SearchObject,
+    page: number,
+    pageSize: number,
+  ): Promise<{
+    total?: number;
+    page: number;
+    pageSize: number;
+    uids: string;
+    hasMore: boolean;
+  }> {
+    const start = (page - 1) * pageSize + 1;
+    const end = page * pageSize;
+
+    const client = await this.connections.getImapClient(account);
+    const lock = await client.getMailboxLock(sanitizeMailboxName(folder));
+    try {
+      // Check if server supports PARTIAL (RFC 9394) for true server-side paging
+      const hasPartial = (
+        client as unknown as { capabilities: Map<string, boolean> }
+      ).capabilities.has('PARTIAL');
+
+      let returnOptions: ('COUNT' | 'ALL' | { partial: string })[];
+      if (hasPartial) {
+        returnOptions =
+          page === 1 ? ['COUNT', { partial: `${start}:${end}` }] : [{ partial: `${start}:${end}` }];
+      } else {
+        returnOptions = page === 1 ? ['COUNT', 'ALL'] : ['ALL'];
+      }
+
+      const result = await (
+        client as unknown as {
+          search: (q: unknown, opts: unknown) => Promise<unknown>;
+        }
+      ).search(query, { uid: true, returnOptions });
+
+      if (!result) {
+        return { page, pageSize, uids: '', hasMore: false };
+      }
+
+      if (Array.isArray(result)) {
+        // Compatibility fallback: ESEARCH not available, imapflow returned full UID array
+        const uidArray = result as number[];
+        const total = uidArray.length;
+        const pageSlice = uidArray.slice(start - 1, end);
+        const uids = pageSlice.join(',');
+        const hasMore = end < total;
+        return { total, page, pageSize, uids, hasMore };
+      }
+
+      if (typeof result !== 'object') {
+        return { page, pageSize, uids: '', hasMore: false };
+      }
+
+      const esearch = result as {
+        count?: number;
+        all?: string;
+        partial?: { range: string; messages: string };
+      };
+
+      if (esearch.partial) {
+        // Server supports PARTIAL — use directly
+        const uids = esearch.partial.messages;
+        const total = esearch.count;
+        const hasMore = total !== undefined ? end < total : countSequenceSet(uids) === pageSize;
+        return { total, page, pageSize, uids, hasMore };
+      }
+
+      // ESEARCH without PARTIAL: slice the ALL sequence-set client-side
+      const total = esearch.count;
+      const allUids = esearch.all ?? '';
+      const uids = sliceSequenceSet(allUids, start - 1, end);
+      const hasMore = total !== undefined ? end < total : countSequenceSet(uids) === pageSize;
+      return { total, page, pageSize, uids, hasMore };
+    } finally {
+      lock.release();
+    }
   }
 }
