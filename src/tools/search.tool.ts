@@ -33,12 +33,12 @@ function buildQuery(params: {
   if (params.subject) q.subject = params.subject;
   if (params.since) {
     const d = new Date(params.since);
-    if (isNaN(d.getTime())) throw new Error(`Invalid 'since' date: ${params.since}`);
+    if (Number.isNaN(d.getTime())) throw new Error(`Invalid 'since' date: ${params.since}`);
     q.since = d;
   }
   if (params.before) {
     const d = new Date(params.before);
-    if (isNaN(d.getTime())) throw new Error(`Invalid 'before' date: ${params.before}`);
+    if (Number.isNaN(d.getTime())) throw new Error(`Invalid 'before' date: ${params.before}`);
     q.before = d;
   }
   if (params.seen !== undefined) q.seen = params.seen;

@@ -221,24 +221,71 @@ async function messageToEmail(
  */
 function countSequenceSet(seqSet: string): number {
   if (!seqSet) return 0;
-  let count = 0;
-  for (const part of seqSet.split(',')) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const rangeParts = trimmed.split(':');
-    if (rangeParts.length === 2) {
-      const lo = Number(rangeParts[0]);
-      const hi = Number(rangeParts[1]);
-      if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
-        count += hi - lo + 1;
-      } else {
-        count += 1; // malformed range, count as 1
+  return seqSet
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .reduce((count, part) => {
+      const [loStr, hiStr] = part.split(':');
+      if (hiStr === undefined) return count + 1;
+      const lo = Number(loStr);
+      const hi = Number(hiStr);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) return count + (hi - lo + 1);
+      return count + 1; // malformed range, count as 1
+    }, 0);
+}
+
+/**
+ * Expand a compact sequence-set string into an array of individual UIDs.
+ * E.g. "1,5:8,20" → [1, 5, 6, 7, 8, 20]
+ */
+function expandSequenceSet(seqSet: string): number[] {
+  if (!seqSet) return [];
+  return seqSet
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .flatMap((part) => {
+      const [loStr, hiStr] = part.split(':');
+      if (hiStr === undefined) {
+        const n = Number(loStr);
+        return Number.isFinite(n) ? [n] : [];
       }
-    } else {
-      count += 1; // single UID
-    }
-  }
-  return count;
+      const lo = Number(loStr);
+      const hi = Number(hiStr);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [];
+      return Array.from({ length: hi - lo + 1 }, (_, idx) => lo + idx);
+    });
+}
+
+/**
+ * Compact an array of UIDs into sequence-set notation.
+ * E.g. [1, 5, 6, 7, 8, 20] → "1,5:8,20"
+ */
+function compactSequenceSet(uids: number[]): string {
+  if (uids.length === 0) return '';
+  return uids
+    .reduce<[number, number][]>((ranges, uid) => {
+      const last = ranges[ranges.length - 1];
+      if (last && uid === last[1] + 1) {
+        last[1] = uid;
+      } else {
+        ranges.push([uid, uid]);
+      }
+      return ranges;
+    }, [])
+    .map(([lo, hi]) => (lo === hi ? `${lo}` : `${lo}:${hi}`))
+    .join(',');
+}
+
+/**
+ * Extract a positional slice from a compact sequence-set string.
+ * Expands ranges, slices by position [startIdx, endIdx), then re-compacts.
+ * Used when server has ESEARCH but not PARTIAL — we get ALL UIDs as a
+ * compact string and page client-side.
+ */
+function sliceSequenceSet(seqSet: string, startIdx: number, endIdx: number): string {
+  return compactSequenceSet(expandSequenceSet(seqSet).slice(startIdx, endIdx));
 }
 
 // ---------------------------------------------------------------------------
@@ -1855,14 +1902,23 @@ export default class ImapService {
   }> {
     const start = (page - 1) * pageSize + 1;
     const end = page * pageSize;
-    const partialRange = `${start}:${end}`;
-
-    const returnOptions: ('COUNT' | { partial: string })[] =
-      page === 1 ? ['COUNT', { partial: partialRange }] : [{ partial: partialRange }];
 
     const client = await this.connections.getImapClient(account);
     const lock = await client.getMailboxLock(sanitizeMailboxName(folder));
     try {
+      // Check if server supports PARTIAL (RFC 9394) for true server-side paging
+      const hasPartial = (
+        client as unknown as { capabilities: Map<string, boolean> }
+      ).capabilities.has('PARTIAL');
+
+      let returnOptions: ('COUNT' | 'ALL' | { partial: string })[];
+      if (hasPartial) {
+        returnOptions =
+          page === 1 ? ['COUNT', { partial: `${start}:${end}` }] : [{ partial: `${start}:${end}` }];
+      } else {
+        returnOptions = page === 1 ? ['COUNT', 'ALL'] : ['ALL'];
+      }
+
       const result = await (
         client as unknown as {
           search: (q: unknown, opts: unknown) => Promise<unknown>;
@@ -1889,13 +1945,23 @@ export default class ImapService {
 
       const esearch = result as {
         count?: number;
+        all?: string;
         partial?: { range: string; messages: string };
       };
 
-      const uids = esearch.partial?.messages ?? '';
-      const total = esearch.count;
-      const hasMore = total !== undefined ? end < total : countSequenceSet(uids) === pageSize;
+      if (esearch.partial) {
+        // Server supports PARTIAL — use directly
+        const uids = esearch.partial.messages;
+        const total = esearch.count;
+        const hasMore = total !== undefined ? end < total : countSequenceSet(uids) === pageSize;
+        return { total, page, pageSize, uids, hasMore };
+      }
 
+      // ESEARCH without PARTIAL: slice the ALL sequence-set client-side
+      const total = esearch.count;
+      const allUids = esearch.all ?? '';
+      const uids = sliceSequenceSet(allUids, start - 1, end);
+      const hasMore = total !== undefined ? end < total : countSequenceSet(uids) === pageSize;
       return { total, page, pageSize, uids, hasMore };
     } finally {
       lock.release();

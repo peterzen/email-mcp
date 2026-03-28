@@ -9,6 +9,10 @@ function createMockImapClient() {
   const releaseFn = vi.fn();
   return {
     usable: true,
+    capabilities: new Map([
+      ['ESEARCH', true],
+      ['PARTIAL', true],
+    ]),
     getMailboxLock: vi.fn().mockResolvedValue({ release: releaseFn }),
     list: vi.fn().mockResolvedValue([]),
     status: vi.fn().mockResolvedValue({ messages: 5, unseen: 2 }),
