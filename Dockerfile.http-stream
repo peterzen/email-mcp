@@ -1,0 +1,104 @@
+# ── Build stage ───────────────────────────────────────────────────────────────
+# Identical to the default Dockerfile — produces a pruned, production-ready
+# Node app at /app. Kept in sync intentionally so this image can be built in
+# one step (`docker build -f Dockerfile.http-stream`) without first building
+# the base `email-mcp:latest` image.
+FROM node:24-slim AS builder
+
+WORKDIR /app
+
+# Enable pnpm via corepack
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+
+# Install dependencies (layer cached unless lock changes)
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+
+# Build TypeScript
+COPY tsconfig.json tsconfig.build.json ./
+COPY src/ src/
+RUN pnpm build
+
+# Remove dev dependencies
+RUN pnpm prune --prod
+
+# ── Production stage ──────────────────────────────────────────────────────────
+# Wraps the stdio MCP server with mcp-streamablehttp-proxy so it is reachable
+# over MCP Streamable HTTP on port 8000.
+#
+# Why mcp-streamablehttp-proxy and not supergateway:
+#   Supergateway 3.4.3's stdioToStatefulStreamableHttp gateway has a class of
+#   unhandled-error bugs that crash the stdio child under real client load:
+#     1. POST with incomplete `Accept` header (SDK throws Not Acceptable / 406
+#        at webStandardStreamableHttp.js:379, propagates as unhandled throw,
+#        child is SIGTERM'd).
+#     2. Duplicate GET /mcp SSE streams (SDK throws Conflict / 409 at
+#        webStandardStreamableHttp.js:212, same propagation).
+#     3. Client disconnects mid-response on a large tools/list payload (SDK
+#        throws "No connection established for request ID: N" at
+#        webStandardStreamableHttp.js:699, same propagation).
+#   All three live in supergateway's dist/gateways/stdioToStatefulStreamableHttp.js.
+#   Observed in production with Claude.ai's Custom Connector against a 51-tool
+#   server — tools/list races the connection close, the child crashes, tools
+#   show up in the settings UI (from a prior successful initialize) but are
+#   never bound into the conversation runtime.
+#
+#   mcp-streamablehttp-proxy (atrawog/mcp-streamablehttp-proxy) is architecturally
+#   immune to this bug class because it spawns one stdio subprocess PER SESSION
+#   instead of sharing a single child across all clients. A session's protocol
+#   error can only kill its own subprocess — other sessions are isolated. It's
+#   Python-based so it doesn't share the @modelcontextprotocol/sdk JavaScript
+#   transport code path where the above bugs live.
+#
+# Why Streamable HTTP and not SSE:
+#   - Streamable HTTP is the current MCP transport standard (spec revision
+#     2025-03-26). It replaced HTTP+SSE (2024-11-05), which is deprecated.
+#   - Claude.ai "Custom Connectors" speak Streamable HTTP.
+FROM node:24-slim AS production
+
+LABEL org.opencontainers.image.title="email-mcp (HTTP Stream)" \
+      org.opencontainers.image.description="email-mcp wrapped with mcp-streamablehttp-proxy for MCP Streamable HTTP transport on port 8000" \
+      org.opencontainers.image.url="https://github.com/codefuturist/email-mcp" \
+      org.opencontainers.image.source="https://github.com/codefuturist/email-mcp" \
+      org.opencontainers.image.licenses="LGPL-3.0-or-later" \
+      org.opencontainers.image.vendor="codefuturist"
+
+WORKDIR /app
+
+# Copy only production artifacts
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/package.json ./
+
+# Create config directory for volume mount
+RUN mkdir -p /home/node/.config/email-mcp && chown -R node:node /home/node/.config
+
+# Install Python 3 + pip, then install mcp-streamablehttp-proxy.
+# --break-system-packages is acceptable here because this is a single-purpose
+# container, not a general-purpose Python environment, and we do not ship any
+# other Python code that could conflict.
+# --no-cache-dir keeps the image lean.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-pip \
+ && pip3 install --no-cache-dir --break-system-packages mcp-streamablehttp-proxy \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+ENV NODE_ENV=production
+
+# Bind to all interfaces so the container port is reachable from outside,
+# and pin the listening port to 8000 to match the existing haproxy route.
+# (mcp-streamablehttp-proxy defaults to 3000; we override it here.)
+ENV MCP_BIND_HOST=0.0.0.0 \
+    MCP_PORT=8000
+
+EXPOSE 8000
+
+USER node
+
+# Run mcp-streamablehttp-proxy in wrap mode: everything after the proxy's own
+# name is the command to spawn as the stdio child for each new session. This
+# replicates the original stdio entrypoint of the email-mcp base image
+# (node /app/dist/main.js stdio) but gives each session its own subprocess.
+ENTRYPOINT ["mcp-streamablehttp-proxy", \
+    "node", "/app/dist/main.js", "stdio"]
