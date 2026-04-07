@@ -1090,6 +1090,23 @@ export default class ImapService {
     }
   }
 
+  /**
+   * Append a raw RFC822 message to the account's Sent folder (resolved via the
+   * IMAP SPECIAL-USE extension, RFC 6154). Used by SmtpService after a
+   * successful SMTP send so the sender's mailbox shows the outgoing message.
+   *
+   * Mailu/Dovecot does not auto-file submission traffic — clients must
+   * explicitly APPEND a copy. The buffer should be the same RFC822 bytes that
+   * were transmitted (produced via nodemailer's MailComposer).
+   */
+  async appendToSent(accountName: string, raw: Buffer): Promise<void> {
+    const client = await this.connections.getImapClient(accountName);
+    const mailboxes = await client.list();
+    const sent = mailboxes.find((mb) => mb.specialUse === '\\Sent');
+    const sentPath = sent?.path ?? 'Sent';
+    await client.append(sentPath, raw, ['\\Seen']);
+  }
+
   // -------------------------------------------------------------------------
   // Mailbox (folder) CRUD
   // -------------------------------------------------------------------------

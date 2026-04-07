@@ -4,7 +4,16 @@
  * No MCP dependency — fully unit-testable.
  */
 
+import { randomUUID } from 'node:crypto';
+// Deep import: MailComposer is documented in nodemailer's docs but is not in
+// the package's exports map. The lib/mail-composer path has been stable for
+// ~10 years. The smoke test in smtp.service.test.ts imports this module so a
+// future nodemailer upgrade that breaks the path is caught in CI.
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+import type Mail from 'nodemailer/lib/mailer/index.js';
+
 import type { IConnectionManager } from '../connections/types.js';
+import { mcpLog } from '../logging.js';
 import type RateLimiter from '../safety/rate-limiter.js';
 import type { SendResult } from '../types/index.js';
 import type ImapService from './imap.service.js';
@@ -34,9 +43,8 @@ export default class SmtpService {
     this.checkRateLimit(accountName);
 
     const account = this.connections.getAccount(accountName);
-    const transport = await this.connections.getSmtpTransport(accountName);
 
-    const result = await transport.sendMail({
+    return this.sendAndFile(accountName, {
       from: account.fullName ? `"${account.fullName}" <${account.email}>` : account.email,
       to: options.to.join(', '),
       cc: options.cc?.join(', '),
@@ -44,11 +52,6 @@ export default class SmtpService {
       subject: options.subject,
       ...(options.html ? { html: options.body } : { text: options.body }),
     });
-
-    return {
-      messageId: result.messageId ?? '',
-      status: 'sent',
-    };
   }
 
   // -------------------------------------------------------------------------
@@ -96,9 +99,7 @@ export default class SmtpService {
       ? original.subject
       : `Re: ${original.subject}`;
 
-    const transport = await this.connections.getSmtpTransport(accountName);
-
-    const result = await transport.sendMail({
+    return this.sendAndFile(accountName, {
       from: account.fullName ? `"${account.fullName}" <${account.email}>` : account.email,
       to: to.join(', '),
       cc: cc.length > 0 ? cc.join(', ') : undefined,
@@ -107,11 +108,6 @@ export default class SmtpService {
       references: references.join(' '),
       ...(options.html ? { html: options.body } : { text: options.body }),
     });
-
-    return {
-      messageId: result.messageId ?? '',
-      status: 'sent',
-    };
   }
 
   // -------------------------------------------------------------------------
@@ -151,20 +147,13 @@ export default class SmtpService {
     const originalBody = original.bodyText ?? original.bodyHtml ?? '';
     const fullBody = (options.body ?? '') + forwardHeader + originalBody;
 
-    const transport = await this.connections.getSmtpTransport(accountName);
-
-    const result = await transport.sendMail({
+    return this.sendAndFile(accountName, {
       from: account.fullName ? `"${account.fullName}" <${account.email}>` : account.email,
       to: options.to.join(', '),
       cc: options.cc?.join(', '),
       subject,
       text: fullBody,
     });
-
-    return {
-      messageId: result.messageId ?? '',
-      status: 'sent',
-    };
   }
 
   // -------------------------------------------------------------------------
@@ -195,12 +184,11 @@ export default class SmtpService {
     );
 
     const account = this.connections.getAccount(accountName);
-    const transport = await this.connections.getSmtpTransport(accountName);
 
     const to = draft.to.map((a) => a.address).join(', ');
     const cc = draft.cc?.map((a) => a.address).join(', ');
 
-    const result = await transport.sendMail({
+    const result = await this.sendAndFile(accountName, {
       from: account.fullName ? `"${account.fullName}" <${account.email}>` : account.email,
       to,
       cc,
@@ -213,9 +201,70 @@ export default class SmtpService {
     // Delete the draft after successful send
     await this.imapService.deleteDraft(accountName, draftId, draftsPath);
 
-    return {
-      messageId: result.messageId ?? '',
-      status: 'sent',
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Send + file in Sent folder (shared by sendEmail / replyToEmail /
+  // forwardEmail / sendDraft)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Serialize the message once with MailComposer, transmit it via SMTP, then
+   * APPEND a copy to the sender's Sent folder (resolved by ImapService via the
+   * IMAP SPECIAL-USE extension).
+   *
+   * Why pin Message-ID and Date here: nodemailer re-serializes the message
+   * inside `transport.sendMail`, generating these headers itself if not
+   * supplied. Pinning them up-front guarantees the bytes we APPEND to Sent
+   * have the same Message-ID as the bytes that were transmitted, so reply
+   * threading works.
+   *
+   * Failure semantics: if the IMAP APPEND fails AFTER a successful SMTP send,
+   * we MUST NOT throw — the recipient already has the message and a thrown
+   * error would mislead the caller into retrying (causing duplicate delivery).
+   * Instead we log and surface the problem via `SendResult.warning`.
+   */
+  private async sendAndFile(accountName: string, mailOptions: Mail.Options): Promise<SendResult> {
+    const account = this.connections.getAccount(accountName);
+    const domain = account.email.split('@')[1] ?? 'localhost';
+    const messageId = mailOptions.messageId ?? `<${randomUUID()}@${domain}>`;
+
+    const pinned: Mail.Options = {
+      ...mailOptions,
+      messageId,
+      date: mailOptions.date ?? new Date(),
     };
+
+    // Serialize once for the IMAP append. MimeNode.build() has a Promise
+    // overload, so no manual callback wrapping needed.
+    const raw: Buffer = await new MailComposer(pinned).compile().build();
+
+    const transport = await this.connections.getSmtpTransport(accountName);
+    const result = await transport.sendMail(pinned);
+
+    const warning = await this.appendToSentSafely(accountName, raw);
+
+    return {
+      messageId: result.messageId ?? messageId,
+      status: 'sent',
+      warning,
+    };
+  }
+
+  /**
+   * APPEND to Sent without throwing — see failure semantics on `sendAndFile`.
+   * Returns a warning string when the append fails, `undefined` on success.
+   */
+  private async appendToSentSafely(accountName: string, raw: Buffer): Promise<string | undefined> {
+    try {
+      await this.imapService.appendToSent(accountName, raw);
+      return undefined;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const warning = `Sent successfully but failed to file copy in Sent folder: ${reason}`;
+      await mcpLog('warning', 'smtp', warning);
+      return warning;
+    }
   }
 }
