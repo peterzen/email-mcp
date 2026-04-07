@@ -202,6 +202,8 @@ export interface Email extends EmailMeta {
 export interface SendResult {
   messageId: string;
   status: 'sent' | 'failed';
+  /** Populated when the SMTP send succeeded but the Sent-folder IMAP APPEND failed. */
+  warning?: string;
 }
 
 export interface PaginatedResult<T> {
