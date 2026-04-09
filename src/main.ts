@@ -4,6 +4,7 @@
  *
  * Subcommands:
  *   stdio     Run as MCP server over stdio (default)
+ *   http      Run as MCP server over HTTP+SSE (for remote/claude.ai connections)
  *   setup     Interactive account setup wizard
  *   test      Test IMAP/SMTP connections
  *   config    Config management (show, path, init)
@@ -39,6 +40,7 @@ Usage:
 
 Commands:
   stdio       Run as MCP server over stdio (default)
+  http        Run as MCP server over HTTP+SSE (for remote/claude.ai connections)
   account     Account management (list, add, edit, delete)
   setup       Alias for 'account add'
   test        Test connections for all or a specific account
@@ -49,7 +51,9 @@ Commands:
   help        Show this help message
 
 Examples:
-  email-mcp                         # Start MCP server
+  email-mcp                         # Start MCP server (stdio)
+  email-mcp http                    # Start HTTP+SSE server on port 8000
+  email-mcp http 3000               # Start HTTP+SSE server on custom port
   email-mcp account list             # List configured accounts
   email-mcp account add              # Add a new email account
   email-mcp account edit personal    # Edit an account
@@ -181,6 +185,12 @@ async function main(): Promise<void> {
     case 'stdio':
       await runServer();
       break;
+
+    case 'http': {
+      const { default: runHttpServer } = await import('./cli/http.js');
+      await runHttpServer(process.argv[3]);
+      break;
+    }
 
     case 'setup': {
       const { default: runSetup } = await import('./cli/setup.js');

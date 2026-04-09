@@ -43,4 +43,4 @@ ENV NODE_ENV=production
 USER node
 
 ENTRYPOINT ["node", "dist/main.js"]
-CMD ["stdio"]
+CMD ["http"]
