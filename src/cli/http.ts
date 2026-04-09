@@ -55,7 +55,7 @@ export default async function runHttpServer(portArg?: string): Promise<void> {
 
   const sessions = new Map<string, SessionEntry>();
 
-  async function createSession(transport: StreamableHTTPServerTransport): Promise<void> {
+  async function createSession(transport: StreamableHTTPServerTransport): Promise<() => Promise<void>> {
     const oauthService = new OAuthService();
     const connections = new ConnectionManager(config.accounts, oauthService);
     const rateLimiter = new RateLimiter(config.settings.rateLimit);
@@ -157,10 +157,7 @@ export default async function runHttpServer(portArg?: string): Promise<void> {
 
     await server.connect(transport);
 
-    // Register after connect so sessionId is available
-    if (transport.sessionId) {
-      sessions.set(transport.sessionId, { transport, cleanup });
-    }
+    return cleanup;
   }
 
   async function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -222,9 +219,12 @@ export default async function runHttpServer(portArg?: string): Promise<void> {
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sid) => {
             process.stderr.write(`[email-mcp] New session: ${sid}\n`);
+            sessions.set(sid, { transport, cleanup: transportCleanup });
           },
         });
-        await createSession(transport);
+        // cleanup is set by createSession after services are wired up
+        let transportCleanup: () => Promise<void> = async () => {};
+        transportCleanup = await createSession(transport);
         await transport.handleRequest(req, res, parsedBody);
       } else if (req.method === 'GET') {
         // GET without session ID: client probing before it has a session
